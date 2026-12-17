@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         正风网校-后台挂机终结版-V16.4 (SPA)
+// @name         正风网校-后台挂机终结版-V16.5 (NextLecture)
 // @namespace    http://tampermonkey.net/
-// @version      16.4
-// @description  【V16.4】适配2026改版：SPA hash 路由自动启动；兼容 Aliplayer 的 play() 无返回值。
+// @version      16.5
+// @description  【V16.5】修复 4x/8x 播完不自动下一讲：播放结束后直接点击目录的下一讲。
 // @author       Assistant
 // @match        *://*.zfwx.com/*
 // @match        *://vv.zfwx.com/*
@@ -43,12 +43,13 @@
     let videoDurationChecked = false;
     let isShortVideo = false;
     let isLaunching = false;  // 本地锁：防止同一页面内重复触发
-    let pendingLaunchTimer = null;  // 【V16.4】防止 setTimeout 回调堆积
-    let myInstanceId = null;  // 【V16.4】Player 唯一实例 ID
+    let pendingLaunchTimer = null;  // 【V16.5】防止 setTimeout 回调堆积
+    let myInstanceId = null;  // 【V16.5】Player 唯一实例 ID
+    let endedHandled = false;  // 【V16.5】本讲结束只处理一次
 
     function log(msg, color = "#00bcd4") {
         if (!CONFIG.debug) return;
-        console.log(`%c[正风V16.4]%c ${msg}`, `color:${color};font-weight:bold`, "");
+        console.log(`%c[正风V16.5]%c ${msg}`, `color:${color};font-weight:bold`, "");
         const el = document.getElementById('z-status-text');
         if (el) el.innerText = msg;
     }
@@ -125,7 +126,7 @@
     }
 
     function updateHeartbeat() {
-        // 【V16.4】心跳时同时检查自己的实例 ID 是否还是活跃的
+        // 【V16.5】心跳时同时检查自己的实例 ID 是否还是活跃的
         if (myInstanceId) {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance && currentInstance !== myInstanceId) {
@@ -233,7 +234,7 @@
         const currentUserSpeed = getUserSpeed();
 
         div.innerHTML = `
-            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.4</div>
+            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.5</div>
             <div style="margin:4px 0;">模式: <span style="color:#FFEB3B">${mode}</span></div>
             <div style="margin:4px 0;">倍速: <span id="z-speed-text" style="color:#4CAF50">${currentUserSpeed}x</span></div>
             <div style="margin:8px 0;">
@@ -337,7 +338,7 @@
         updateSpeedDisplay(getUserSpeed());
         expandAllCourses();
 
-        // 【V16.4】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
+        // 【V16.5】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
         if (!pendingLaunchTimer) {
             pendingLaunchTimer = setTimeout(() => {
                 pendingLaunchTimer = null;
@@ -445,7 +446,7 @@
     function runPlayerMode() {
         createPanel('PLAYER');
 
-        // 【V16.4】生成唯一实例 ID 并写入 localStorage
+        // 【V16.5】生成唯一实例 ID 并写入 localStorage
         myInstanceId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         const existingInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
 
@@ -485,7 +486,7 @@
             }
         });
 
-        // 【V16.4】延迟 3 秒后再次确认自己是唯一实例
+        // 【V16.5】延迟 3 秒后再次确认自己是唯一实例
         setTimeout(() => {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance !== myInstanceId) {
@@ -503,9 +504,37 @@
         }, CONFIG.playerScanInterval);
     }
 
+    // 【V16.5】播放结束后，直接点击目录里的下一讲。
+    // 改版站点用 multiple 变量累计 sysNewTime；脚本把 multiple 固定为 2.0 以绕过“multiple<=2 才记学时”，
+    // 但实际 video.playbackRate 是 4x/8x 时 sysNewTime 只按 2 倍速累加。播放到末尾时
+    // sysNewTime+240 < nowPlayTime，站方的 ended 自动下一讲不触发；回到列表又因为进度没满 100%
+    // 重新选回同一讲，表现为“不能自动播放下一讲”。
+    // 因此结束后直接从右侧目录（.play_playerML li.on 的下一项）点击下一讲。
+    function tryAutoPlayNextLecture() {
+        const items = document.querySelectorAll('.play_playerML li');
+        let currentIndex = -1;
+        for (let i = 0; i < items.length; i++) {
+            if (items[i].classList.contains('on')) { currentIndex = i; break; }
+        }
+        if (currentIndex < 0 || currentIndex + 1 >= items.length) return false;
+        const nextItem = items[currentIndex + 1];
+        if (nextItem.getAttribute('data-status') !== 'bofang') return false;
+        const nextBtn = nextItem.querySelector('.cw');
+        if (!nextBtn) return false;
+        log(`▶ 自动播放下一讲：${(nextBtn.innerText || '').trim().slice(0, 30)}`, "#4CAF50");
+        endedHandled = true;
+        videoDurationChecked = false;
+        isShortVideo = false;
+        currentSpeed = getUserSpeed();
+        nextBtn.click();
+        return true;
+    }
+
     function manageVideo() {
         const v = document.querySelector('video');
         if (!v) return;
+
+        if (!v.ended) endedHandled = false;
 
         if (!videoDurationChecked && v.duration && !isNaN(v.duration)) {
             videoDurationChecked = true;
@@ -535,7 +564,7 @@
         }
 
         if (v.paused && !v.ended && v.readyState > 2) {
-            // 【V16.4】改版后的 Aliplayer 会重写 video.play()，其返回 undefined 而非 Promise；
+            // 【V16.5】改版后的 Aliplayer 会重写 video.play()，其返回 undefined 而非 Promise；
             //            直接 .catch() 会每秒抛 TypeError。这里做兼容处理。
             try {
                 const playPromise = v.play();
@@ -546,6 +575,9 @@
         }
 
         if (v.ended) {
+            if (endedHandled) return;
+            if (tryAutoPlayNextLecture()) return;
+            endedHandled = true;
             log("🎉 播放结束，关闭窗口...", "#4CAF50");
             setTimeout(() => {
                 clearPlayerLock();
@@ -586,7 +618,7 @@
             if (txt.includes('重复') || txt.includes('多窗口') || txt.includes('不计入')) {
                 layerBtn.click();
                 log("检测到多窗口警告，关闭自身", "#f44336");
-                // 【V16.4】发现多窗口警告 → 说明自己是多余的，关闭
+                // 【V16.5】发现多窗口警告 → 说明自己是多余的，关闭
                 clearPlayerLock();
                 setNeedRefresh();
                 setTimeout(() => window.close(), 1000);
@@ -619,7 +651,7 @@
 
     window.addEventListener('load', bootForLocation);
 
-    // 【V16.4】2026改版：我的中心改成 hash 路由 SPA——点“我要听课”只把地址改成 #/tingke，
+    // 【V16.5】2026改版：我的中心改成 hash 路由 SPA——点“我要听课”只把地址改成 #/tingke，
     // 不会重新触发 load，document-start 的脚本也就不会再次执行。
     // 监听 hashchange：进入听课页/播放页时主动 reload，让脚本以正确 URL 重新启动。
     window.addEventListener('hashchange', () => {
