@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         正风网校-后台挂机终结版-V16.3 (SingleWindow)
+// @name         正风网校-后台挂机终结版-V16.4 (SPA)
 // @namespace    http://tampermonkey.net/
-// @version      16.3
-// @description  【V16.3】严格单窗口：修复定时器堆积、noopener、Player自检。
+// @version      16.4
+// @description  【V16.4】适配2026改版：SPA hash 路由自动启动；兼容 Aliplayer 的 play() 无返回值。
 // @author       Assistant
 // @match        *://*.zfwx.com/*
 // @match        *://vv.zfwx.com/*
@@ -43,12 +43,12 @@
     let videoDurationChecked = false;
     let isShortVideo = false;
     let isLaunching = false;  // 本地锁：防止同一页面内重复触发
-    let pendingLaunchTimer = null;  // 【V16.3】防止 setTimeout 回调堆积
-    let myInstanceId = null;  // 【V16.3】Player 唯一实例 ID
+    let pendingLaunchTimer = null;  // 【V16.4】防止 setTimeout 回调堆积
+    let myInstanceId = null;  // 【V16.4】Player 唯一实例 ID
 
     function log(msg, color = "#00bcd4") {
         if (!CONFIG.debug) return;
-        console.log(`%c[正风V16.3]%c ${msg}`, `color:${color};font-weight:bold`, "");
+        console.log(`%c[正风V16.4]%c ${msg}`, `color:${color};font-weight:bold`, "");
         const el = document.getElementById('z-status-text');
         if (el) el.innerText = msg;
     }
@@ -125,7 +125,7 @@
     }
 
     function updateHeartbeat() {
-        // 【V16.3】心跳时同时检查自己的实例 ID 是否还是活跃的
+        // 【V16.4】心跳时同时检查自己的实例 ID 是否还是活跃的
         if (myInstanceId) {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance && currentInstance !== myInstanceId) {
@@ -233,7 +233,7 @@
         const currentUserSpeed = getUserSpeed();
 
         div.innerHTML = `
-            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.3</div>
+            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.4</div>
             <div style="margin:4px 0;">模式: <span style="color:#FFEB3B">${mode}</span></div>
             <div style="margin:4px 0;">倍速: <span id="z-speed-text" style="color:#4CAF50">${currentUserSpeed}x</span></div>
             <div style="margin:8px 0;">
@@ -337,7 +337,7 @@
         updateSpeedDisplay(getUserSpeed());
         expandAllCourses();
 
-        // 【V16.3】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
+        // 【V16.4】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
         if (!pendingLaunchTimer) {
             pendingLaunchTimer = setTimeout(() => {
                 pendingLaunchTimer = null;
@@ -445,7 +445,7 @@
     function runPlayerMode() {
         createPanel('PLAYER');
 
-        // 【V16.3】生成唯一实例 ID 并写入 localStorage
+        // 【V16.4】生成唯一实例 ID 并写入 localStorage
         myInstanceId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         const existingInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
 
@@ -485,7 +485,7 @@
             }
         });
 
-        // 【V16.3】延迟 3 秒后再次确认自己是唯一实例
+        // 【V16.4】延迟 3 秒后再次确认自己是唯一实例
         setTimeout(() => {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance !== myInstanceId) {
@@ -535,7 +535,14 @@
         }
 
         if (v.paused && !v.ended && v.readyState > 2) {
-            v.play().catch(() => { });
+            // 【V16.4】改版后的 Aliplayer 会重写 video.play()，其返回 undefined 而非 Promise；
+            //            直接 .catch() 会每秒抛 TypeError。这里做兼容处理。
+            try {
+                const playPromise = v.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(() => { });
+                }
+            } catch (e) { }
         }
 
         if (v.ended) {
@@ -579,7 +586,7 @@
             if (txt.includes('重复') || txt.includes('多窗口') || txt.includes('不计入')) {
                 layerBtn.click();
                 log("检测到多窗口警告，关闭自身", "#f44336");
-                // 【V16.3】发现多窗口警告 → 说明自己是多余的，关闭
+                // 【V16.4】发现多窗口警告 → 说明自己是多余的，关闭
                 clearPlayerLock();
                 setNeedRefresh();
                 setTimeout(() => window.close(), 1000);
@@ -600,13 +607,25 @@
     // ============================================================
     // ==================== 启动入口 ====================
     // ============================================================
-    window.addEventListener('load', () => {
+    function bootForLocation() {
         const url = location.href;
 
         if (url.includes('/tingke')) {
             runTingkeMode();
         } else if (url.includes('/wxqt/package/course')) {
             runPlayerMode();
+        }
+    }
+
+    window.addEventListener('load', bootForLocation);
+
+    // 【V16.4】2026改版：我的中心改成 hash 路由 SPA——点“我要听课”只把地址改成 #/tingke，
+    // 不会重新触发 load，document-start 的脚本也就不会再次执行。
+    // 监听 hashchange：进入听课页/播放页时主动 reload，让脚本以正确 URL 重新启动。
+    window.addEventListener('hashchange', () => {
+        const url = location.href;
+        if (url.includes('/tingke') || url.includes('/wxqt/package/course')) {
+            location.reload();
         }
     });
 
