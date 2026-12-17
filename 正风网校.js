@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         正风网校-后台挂机终结版-V16.6 (NextLecture)
+// @name         正风网校-后台挂机终结版-V16.7 (Watchdog)
 // @namespace    http://tampermonkey.net/
-// @version      16.6
-// @description  【V16.6】修复与站方“下个视频将在N秒后播放”倒计时相撞后卡在4秒的问题。
+// @version      16.7
+// @description  【V16.7】增加看门狗监控：视频无进度自动恢复，并从断点继续。
 // @author       Assistant
 // @match        *://*.zfwx.com/*
 // @match        *://vv.zfwx.com/*
@@ -28,7 +28,10 @@
         availableSpeeds: [2, 4, 8],
 
         shortVideoDuration: 600,
-        shortVideoSpeed: 2.0
+        shortVideoSpeed: 2.0,
+
+        watchdogStallMs: 15000,
+        watchdogRecoverCooldownMs: 30000
     };
 
     const LOCK_KEY = 'zfwx_player_open';
@@ -43,13 +46,16 @@
     let videoDurationChecked = false;
     let isShortVideo = false;
     let isLaunching = false;  // 本地锁：防止同一页面内重复触发
-    let pendingLaunchTimer = null;  // 【V16.6】防止 setTimeout 回调堆积
-    let myInstanceId = null;  // 【V16.6】Player 唯一实例 ID
-    let endedHandled = false;  // 【V16.6】本讲结束只处理一次
+    let pendingLaunchTimer = null;  // 【V16.7】防止 setTimeout 回调堆积
+    let myInstanceId = null;  // 【V16.7】Player 唯一实例 ID
+    let endedHandled = false;  // 【V16.7】本讲结束只处理一次
+    let wdLastTime = -1;  // 【V16.7】看门狗：上次看到的 currentTime
+    let wdLastProgressAt = Date.now();  // 【V16.7】看门狗：上次看到进度的时刻
+    let wdLastRecoverAt = 0;  // 【V16.7】看门狗：上次恢复尝试的时刻
 
     function log(msg, color = "#00bcd4") {
         if (!CONFIG.debug) return;
-        console.log(`%c[正风V16.6]%c ${msg}`, `color:${color};font-weight:bold`, "");
+        console.log(`%c[正风V16.7]%c ${msg}`, `color:${color};font-weight:bold`, "");
         const el = document.getElementById('z-status-text');
         if (el) el.innerText = msg;
     }
@@ -126,7 +132,7 @@
     }
 
     function updateHeartbeat() {
-        // 【V16.6】心跳时同时检查自己的实例 ID 是否还是活跃的
+        // 【V16.7】心跳时同时检查自己的实例 ID 是否还是活跃的
         if (myInstanceId) {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance && currentInstance !== myInstanceId) {
@@ -234,7 +240,7 @@
         const currentUserSpeed = getUserSpeed();
 
         div.innerHTML = `
-            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.6</div>
+            <div style="font-weight:bold;color:#FF5722;margin-bottom:8px;font-size:14px;">🚀 正风控制中心 V16.7</div>
             <div style="margin:4px 0;">模式: <span style="color:#FFEB3B">${mode}</span></div>
             <div style="margin:4px 0;">倍速: <span id="z-speed-text" style="color:#4CAF50">${currentUserSpeed}x</span></div>
             <div style="margin:8px 0;">
@@ -247,6 +253,7 @@
                 `).join('')}
             </div>
             <div style="margin:4px 0;">状态: <span id="z-status-text" style="color:#8BC34A">初始化...</span></div>
+            <div style="margin:4px 0;">监控: <span id="z-watchdog-text" style="color:#8BC34A">待机</span></div>
         `;
         document.body.appendChild(div);
 
@@ -338,7 +345,7 @@
         updateSpeedDisplay(getUserSpeed());
         expandAllCourses();
 
-        // 【V16.6】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
+        // 【V16.7】用 pendingLaunchTimer 防止多个 setTimeout 回调堆积
         if (!pendingLaunchTimer) {
             pendingLaunchTimer = setTimeout(() => {
                 pendingLaunchTimer = null;
@@ -446,7 +453,7 @@
     function runPlayerMode() {
         createPanel('PLAYER');
 
-        // 【V16.6】生成唯一实例 ID 并写入 localStorage
+        // 【V16.7】生成唯一实例 ID 并写入 localStorage
         myInstanceId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         const existingInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
 
@@ -486,7 +493,7 @@
             }
         });
 
-        // 【V16.6】延迟 3 秒后再次确认自己是唯一实例
+        // 【V16.7】延迟 3 秒后再次确认自己是唯一实例
         setTimeout(() => {
             const currentInstance = localStorage.getItem(PLAYER_INSTANCE_KEY);
             if (currentInstance !== myInstanceId) {
@@ -504,7 +511,7 @@
         }, CONFIG.playerScanInterval);
     }
 
-    // 【V16.6】播放结束后，直接点击目录里的下一讲。
+    // 【V16.7】播放结束后，直接点击目录里的下一讲。
     // 改版站点用 multiple 变量累计 sysNewTime；脚本把 multiple 固定为 2.0 以绕过“multiple<=2 才记学时”，
     // 但实际 video.playbackRate 是 4x/8x 时 sysNewTime 只按 2 倍速累加。播放到末尾时
     // sysNewTime+240 < nowPlayTime，站方的 ended 自动下一讲不触发；回到列表又因为进度没满 100%
@@ -530,11 +537,58 @@
         return true;
     }
 
+    // 【V16.7】看门狗监控：随时看视频是否在跑（currentTime 是否持续前进）。
+    // 连续 watchdogStallMs 没有前进 → 先尝试 v.play()；5 秒后还不前进 → 记录断点并 reload 本页，
+    // 重载后站内按已记录的学习进度（hadTime）从上次中断的地方继续。
+    function watchdogTick(v) {
+        const now = Date.now();
+        if (v.ended) { wdLastTime = v.currentTime; wdLastProgressAt = now; return; }
+        if (!isFinite(v.currentTime)) return;
+
+        // 正常前进（或同页切换到了下一讲，currentTime 回到 0）
+        if (v.currentTime > wdLastTime + 0.05 || v.currentTime < wdLastTime - 1) {
+            wdLastTime = v.currentTime;
+            wdLastProgressAt = now;
+            const wdEl = document.getElementById('z-watchdog-text');
+            if (wdEl) wdEl.innerText = `运行中 ${Math.floor(v.currentTime)}s / ${Math.floor(v.duration || 0)}s`;
+            return;
+        }
+
+        const stalled = now - wdLastProgressAt;
+        if (stalled < CONFIG.watchdogStallMs) return;
+        if (now - wdLastRecoverAt < CONFIG.watchdogRecoverCooldownMs) return;
+
+        wdLastRecoverAt = now;
+        wdLastProgressAt = now;
+        log(`🛡 监控：已 ${Math.round(stalled / 1000)} 秒无进度，尝试恢复`, "#FF9800");
+        const wdEl = document.getElementById('z-watchdog-text');
+        if (wdEl) wdEl.innerText = `无进度 ${Math.round(stalled / 1000)}s，尝试恢复`;
+
+        // 1) 先补一次 play()
+        try {
+            const playPromise = v.play();
+            if (playPromise && typeof playPromise.catch === 'function') playPromise.catch(() => { });
+        } catch (e) { }
+
+        // 2) 5 秒后还没动 → 记下断点并刷新页面，站内按已记录进度从前次中断处继续
+        const beforeTime = v.currentTime;
+        setTimeout(() => {
+            const vv = document.querySelector('video');
+            if (!vv || vv.ended) return;
+            if (vv.currentTime > beforeTime + 0.1) return;
+            try { sessionStorage.setItem('zfwx_watchdog_resume', String(vv.currentTime)); } catch (e) { }
+            log(`🛡 监控：仍无进度，刷新页面从 ${Math.floor(vv.currentTime)} 秒处继续`, "#FF9800");
+            location.reload();
+        }, 5000);
+    }
+
     function manageVideo() {
         const v = document.querySelector('video');
         if (!v) return;
 
-        // 【V16.6】站方“下个视频将在 N 秒后播放”的倒计时出现时，直接点它的“立即播放”，
+        watchdogTick(v);
+
+        // 【V16.7】站方“下个视频将在 N 秒后播放”的倒计时出现时，直接点它的“立即播放”，
         // 让站方自己的 autoPlayNextFunc 去 clearInterval(countDown) 并隐藏 .blackbj 遮罩。
         // 不能同时再点目录的 .cw：player.on('play') 会清掉倒计时，但不会隐藏 .blackbj，
         // 就会卡在“下个视频将在 4 秒后播放”。
@@ -580,7 +634,7 @@
         }
 
         if (v.paused && !v.ended && v.readyState > 2) {
-            // 【V16.6】改版后的 Aliplayer 会重写 video.play()，其返回 undefined 而非 Promise；
+            // 【V16.7】改版后的 Aliplayer 会重写 video.play()，其返回 undefined 而非 Promise；
             //            直接 .catch() 会每秒抛 TypeError。这里做兼容处理。
             try {
                 const playPromise = v.play();
@@ -634,7 +688,7 @@
             if (txt.includes('重复') || txt.includes('多窗口') || txt.includes('不计入')) {
                 layerBtn.click();
                 log("检测到多窗口警告，关闭自身", "#f44336");
-                // 【V16.6】发现多窗口警告 → 说明自己是多余的，关闭
+                // 【V16.7】发现多窗口警告 → 说明自己是多余的，关闭
                 clearPlayerLock();
                 setNeedRefresh();
                 setTimeout(() => window.close(), 1000);
@@ -667,7 +721,7 @@
 
     window.addEventListener('load', bootForLocation);
 
-    // 【V16.6】2026改版：我的中心改成 hash 路由 SPA——点“我要听课”只把地址改成 #/tingke，
+    // 【V16.7】2026改版：我的中心改成 hash 路由 SPA——点“我要听课”只把地址改成 #/tingke，
     // 不会重新触发 load，document-start 的脚本也就不会再次执行。
     // 监听 hashchange：进入听课页/播放页时主动 reload，让脚本以正确 URL 重新启动。
     window.addEventListener('hashchange', () => {
